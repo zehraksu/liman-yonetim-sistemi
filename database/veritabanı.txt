@@ -1,0 +1,757 @@
+/* ============================================================================
+   LİMAN VE GEMİ YÖNETİM SİSTEMİ — PostgreSQL Kurulum Betiği (Database-First)
+   ----------------------------------------------------------------------------
+   - Betik yeniden çalıştırılabilir: mevcut nesneler önce silinir.
+   - pgAdmin Query Tool'da tek seferde çalıştırılabilir.
+   İçerik:
+     BÖLÜM 0) Temizlik
+     BÖLÜM 1) Tablolar (PK, FK, UNIQUE, CHECK kısıtlarıyla)
+     BÖLÜM 2) Fonksiyonlar ve Saklı Yordamlar
+     BÖLÜM 3) Örnek Veriler
+     BÖLÜM 4) Tetikleyiciler (veri yüklemesinden SONRA oluşturulur)
+   ============================================================================ */
+
+
+/* ============================================================================
+   BÖLÜM 0 — TEMİZLİK (yeniden kurulum için)
+   ============================================================================ */
+
+DROP TABLE IF EXISTS
+    alinanhizmetler, fatura, denetimlog, yukmanifestosu, yanasmalar,
+    sefer, konteyner, kaptan, yolcugemisi, tankergemisi, konteynergemisi,
+    gemi, rihtim, liman, denizciliksirketi, ulke, limanhizmeti
+CASCADE;
+
+DROP PROCEDURE IF EXISTS sp_fatura_olustur(INTEGER);
+DROP PROCEDURE IF EXISTS sp_yanasma_baslat(INTEGER, INTEGER);
+DROP PROCEDURE IF EXISTS sp_yanasma_bitir(INTEGER);
+
+DROP FUNCTION IF EXISTS fn_bos_rihtimlar(INTEGER);
+DROP FUNCTION IF EXISTS fn_denetim_log();
+DROP FUNCTION IF EXISTS fn_fatura_silme_engelle();
+DROP FUNCTION IF EXISTS fn_gemi_alt_tur_kontrol();
+DROP FUNCTION IF EXISTS fn_hizmet_tutar_hesapla();
+DROP FUNCTION IF EXISTS fn_kaptan_sefer_sayisi(INTEGER);
+DROP FUNCTION IF EXISTS fn_manifesto_kontrol();
+DROP FUNCTION IF EXISTS fn_rihtim_durum_guncelle();
+DROP FUNCTION IF EXISTS fn_rihtim_kapasite_kontrol();
+DROP FUNCTION IF EXISTS fn_yanasma_toplam(INTEGER);
+DROP FUNCTION IF EXISTS fn_yanasma_uygunluk();
+
+
+/* ============================================================================
+   BÖLÜM 1 — TABLOLAR (bağımlılık sırasıyla)
+   ============================================================================ */
+
+-- Ulke: İK-1 (benzersiz ad, 3 harfli kod)
+CREATE TABLE ulke (
+    ulke_id   INTEGER GENERATED ALWAYS AS IDENTITY,
+    ulke_adi  VARCHAR(60) NOT NULL,
+    ulke_kodu CHAR(3)     NOT NULL,
+    CONSTRAINT ulke_pkey PRIMARY KEY (ulke_id),
+    CONSTRAINT ulke_ulke_adi_key  UNIQUE (ulke_adi),
+    CONSTRAINT ulke_ulke_kodu_key UNIQUE (ulke_kodu),
+    CONSTRAINT ulke_kodu_format_check CHECK (ulke_kodu ~ '^[A-Z]{3}$')          -- İK-1
+);
+
+CREATE TABLE denizciliksirketi (
+    sirket_id      INTEGER GENERATED ALWAYS AS IDENTITY,
+    sirket_adi     VARCHAR(100) NOT NULL,
+    vergi_no       VARCHAR(10)  NOT NULL,
+    iletisim_email VARCHAR(100),
+    CONSTRAINT denizciliksirketi_pkey PRIMARY KEY (sirket_id),
+    CONSTRAINT denizciliksirketi_vergi_no_key UNIQUE (vergi_no),                -- İK-7
+    CONSTRAINT denizciliksirketi_iletisim_email_check
+        CHECK (iletisim_email LIKE '%_@_%._%')
+);
+
+-- Liman: İK-2 (her liman tek ülkeye bağlı), İK-3 (kapasite >= 1)
+CREATE TABLE liman (
+    liman_id          INTEGER GENERATED ALWAYS AS IDENTITY,
+    liman_adi         VARCHAR(100) NOT NULL,
+    ulke_id           INTEGER      NOT NULL,
+    sehir             VARCHAR(60)  NOT NULL,
+    rihtim_kapasitesi INTEGER      NOT NULL,
+    CONSTRAINT liman_pkey PRIMARY KEY (liman_id),
+    CONSTRAINT liman_rihtim_kapasitesi_check CHECK (rihtim_kapasitesi > 0),     -- İK-3
+    CONSTRAINT liman_ulke_id_fkey FOREIGN KEY (ulke_id)
+        REFERENCES ulke (ulke_id)                                               -- İK-2
+);
+
+-- Rihtim: İK-4 (tek limana ait), İK-5 (kod tekrar edemez), İK-6 (durum değerleri)
+CREATE TABLE rihtim (
+    rihtim_id      INTEGER GENERATED ALWAYS AS IDENTITY,
+    liman_id       INTEGER      NOT NULL,
+    rihtim_kodu    VARCHAR(20)  NOT NULL,
+    maks_uzunluk_m NUMERIC(7,2) NOT NULL,
+    derinlik_m     NUMERIC(5,2) NOT NULL,
+    durum          VARCHAR(15)  NOT NULL DEFAULT 'Bos',
+    CONSTRAINT rihtim_pkey PRIMARY KEY (rihtim_id),
+    CONSTRAINT rihtim_liman_id_rihtim_kodu_key UNIQUE (liman_id, rihtim_kodu),  -- İK-5
+    CONSTRAINT rihtim_durum_check CHECK (durum IN ('Bos', 'Dolu', 'Bakimda')),  -- İK-6
+    CONSTRAINT rihtim_maks_uzunluk_m_check CHECK (maks_uzunluk_m > 0),
+    CONSTRAINT rihtim_derinlik_m_check      CHECK (derinlik_m > 0),
+    CONSTRAINT rihtim_liman_id_fkey FOREIGN KEY (liman_id)
+        REFERENCES liman (liman_id) ON DELETE CASCADE                           -- İK-4
+);
+
+-- Gemi üst varlığı: İK-8 (bayrak), İK-9 (IMO, 1950+), İK-10 (tür ayırt edici)
+-- uq_gemi_id_tur: alt tür tablolarının bileşik FK hedefi (disjoint kalıtım garantisi)
+CREATE TABLE gemi (
+    gemi_id    INTEGER GENERATED ALWAYS AS IDENTITY,
+    imo_no     VARCHAR(12)  NOT NULL,
+    gemi_adi   VARCHAR(100) NOT NULL,
+    gemi_turu  VARCHAR(20)  NOT NULL,
+    ulke_id    INTEGER      NOT NULL,
+    sirket_id  INTEGER      NOT NULL,
+    groston    INTEGER      NOT NULL,
+    uzunluk_m  NUMERIC(7,2) NOT NULL,
+    yapim_yili INTEGER      NOT NULL,
+    CONSTRAINT gemi_pkey PRIMARY KEY (gemi_id),
+    CONSTRAINT gemi_imo_no_key UNIQUE (imo_no),                                 -- İK-9
+    CONSTRAINT uq_gemi_id_tur UNIQUE (gemi_id, gemi_turu),
+    CONSTRAINT gemi_gemi_turu_check
+        CHECK (gemi_turu IN ('Konteyner', 'Tanker', 'Yolcu')),                  -- İK-10
+    CONSTRAINT gemi_imo_no_format_check CHECK (imo_no ~ '^IMO[0-9]{7}$'),       -- İK-9
+    CONSTRAINT gemi_groston_check   CHECK (groston > 0),
+    CONSTRAINT gemi_uzunluk_m_check CHECK (uzunluk_m > 0),
+    CONSTRAINT gemi_yapim_yili_check
+        CHECK (yapim_yili BETWEEN 1950 AND 2100),                               -- İK-9
+    CONSTRAINT gemi_ulke_id_fkey   FOREIGN KEY (ulke_id)   REFERENCES ulke (ulke_id),
+    CONSTRAINT gemi_sirket_id_fkey FOREIGN KEY (sirket_id)
+        REFERENCES denizciliksirketi (sirket_id)                                -- İK-7
+);
+
+-- Alt tür tabloları (Disjoint + Total kalıtım):
+-- gemi_turu sabit CHECK ile kilitli -> bir gemi yalnızca bir alt türe girebilir.
+CREATE TABLE konteynergemisi (
+    gemi_id        INTEGER NOT NULL,
+    gemi_turu      VARCHAR(20) NOT NULL DEFAULT 'Konteyner',
+    teu_kapasitesi INTEGER     NOT NULL,
+    vinc_sayisi    INTEGER     NOT NULL DEFAULT 0,
+    CONSTRAINT konteynergemisi_pkey PRIMARY KEY (gemi_id),
+    CONSTRAINT konteynergemisi_gemi_turu_check    CHECK (gemi_turu = 'Konteyner'),
+    CONSTRAINT konteynergemisi_teu_kapasitesi_check CHECK (teu_kapasitesi > 0),
+    CONSTRAINT konteynergemisi_vinc_sayisi_check    CHECK (vinc_sayisi >= 0),
+    CONSTRAINT fk_konteyner_gemi FOREIGN KEY (gemi_id, gemi_turu)
+        REFERENCES gemi (gemi_id, gemi_turu) ON DELETE CASCADE
+);
+
+CREATE TABLE tankergemisi (
+    gemi_id                INTEGER NOT NULL,
+    gemi_turu              VARCHAR(20)    NOT NULL DEFAULT 'Tanker',
+    sivi_kapasite_m3       NUMERIC(12,2)  NOT NULL,
+    tehlikeli_madde_sinifi VARCHAR(20),
+    CONSTRAINT tankergemisi_pkey PRIMARY KEY (gemi_id),
+    CONSTRAINT tankergemisi_gemi_turu_check       CHECK (gemi_turu = 'Tanker'),
+    CONSTRAINT tankergemisi_sivi_kapasite_m3_check CHECK (sivi_kapasite_m3 > 0),
+    CONSTRAINT fk_tanker_gemi FOREIGN KEY (gemi_id, gemi_turu)
+        REFERENCES gemi (gemi_id, gemi_turu) ON DELETE CASCADE
+);
+
+CREATE TABLE yolcugemisi (
+    gemi_id           INTEGER NOT NULL,
+    gemi_turu         VARCHAR(20) NOT NULL DEFAULT 'Yolcu',
+    yolcu_kapasitesi  INTEGER     NOT NULL,
+    kabin_sayisi      INTEGER     NOT NULL,
+    CONSTRAINT yolcugemisi_pkey PRIMARY KEY (gemi_id),
+    CONSTRAINT yolcugemisi_gemi_turu_check        CHECK (gemi_turu = 'Yolcu'),
+    CONSTRAINT yolcugemisi_yolcu_kapasitesi_check CHECK (yolcu_kapasitesi > 0),
+    CONSTRAINT yolcugemisi_kabin_sayisi_check     CHECK (kabin_sayisi >= 0),
+    CONSTRAINT fk_yolcu_gemi FOREIGN KEY (gemi_id, gemi_turu)
+        REFERENCES gemi (gemi_id, gemi_turu) ON DELETE CASCADE
+);
+
+CREATE TABLE kaptan (
+    kaptan_id     INTEGER GENERATED ALWAYS AS IDENTITY,
+    ad            VARCHAR(50) NOT NULL,
+    soyad         VARCHAR(50) NOT NULL,
+    lisans_no     VARCHAR(30) NOT NULL,
+    deneyim_yili  INTEGER     NOT NULL DEFAULT 0,
+    CONSTRAINT kaptan_pkey PRIMARY KEY (kaptan_id),
+    CONSTRAINT kaptan_lisans_no_key UNIQUE (lisans_no),                         -- İK-14
+    CONSTRAINT kaptan_deneyim_yili_check CHECK (deneyim_yili >= 0)
+);
+
+CREATE TABLE konteyner (
+    konteyner_id  INTEGER GENERATED ALWAYS AS IDENTITY,
+    konteyner_no  VARCHAR(15)  NOT NULL,
+    tip           VARCHAR(20)  NOT NULL,
+    agirlik_kg    NUMERIC(10,2) NOT NULL,
+    durum         VARCHAR(15)  NOT NULL DEFAULT 'Limanda',
+    CONSTRAINT konteyner_pkey PRIMARY KEY (konteyner_id),
+    CONSTRAINT konteyner_konteyner_no_key UNIQUE (konteyner_no),                -- İK-21
+    CONSTRAINT konteyner_agirlik_kg_check CHECK (agirlik_kg >= 0),
+    CONSTRAINT konteyner_durum_check
+        CHECK (durum IN ('Limanda', 'Gemide', 'Teslim'))
+);
+
+-- Sefer: İK-15 (tek gemi, tek kaptan), İK-16 (çıkış != varış), İK-17 (durum)
+CREATE TABLE sefer (
+    sefer_id         INTEGER GENERATED ALWAYS AS IDENTITY,
+    gemi_id          INTEGER   NOT NULL,
+    kaptan_id        INTEGER   NOT NULL,
+    cikis_liman_id   INTEGER   NOT NULL,
+    varis_liman_id   INTEGER   NOT NULL,
+    planlanan_varis  TIMESTAMP NOT NULL,
+    gerceklesen_varis TIMESTAMP,
+    sefer_durumu     VARCHAR(15) NOT NULL DEFAULT 'Planlandi',
+    CONSTRAINT sefer_pkey PRIMARY KEY (sefer_id),
+    CONSTRAINT sefer_limanlar_farkli_check
+        CHECK (cikis_liman_id <> varis_liman_id),                               -- İK-16
+    CONSTRAINT sefer_sefer_durumu_check
+        CHECK (sefer_durumu IN ('Planlandi', 'Yolda', 'Tamamlandi', 'Iptal')),  -- İK-17
+    CONSTRAINT sefer_gemi_id_fkey     FOREIGN KEY (gemi_id)        REFERENCES gemi (gemi_id),
+    CONSTRAINT sefer_kaptan_id_fkey   FOREIGN KEY (kaptan_id)      REFERENCES kaptan (kaptan_id),
+    CONSTRAINT sefer_cikis_liman_id_fkey FOREIGN KEY (cikis_liman_id) REFERENCES liman (liman_id),  -- İK-16
+    CONSTRAINT sefer_varis_liman_id_fkey FOREIGN KEY (varis_liman_id) REFERENCES liman (liman_id)   -- İK-16
+);
+
+-- Yanasmalar: İK-18 (yanaşma), İK-19 (uygunluk), İK-20 (otomatik durum)
+CREATE TABLE yanasmalar (
+    yanasma_id     INTEGER GENERATED ALWAYS AS IDENTITY,
+    sefer_id       INTEGER      NOT NULL,
+    rihtim_id      INTEGER      NOT NULL,
+    giris_zamani   TIMESTAMP    NOT NULL,
+    cikis_zamani   TIMESTAMP,
+    rihtim_ucreti  NUMERIC(12,2) NOT NULL DEFAULT 0,
+    CONSTRAINT yanasmalar_pkey PRIMARY KEY (yanasma_id),
+    CONSTRAINT yanasmalar_cikis_giris_check
+        CHECK (cikis_zamani IS NULL OR cikis_zamani > giris_zamani),
+    CONSTRAINT yanasmalar_rihtim_ucreti_check CHECK (rihtim_ucreti >= 0),
+    CONSTRAINT yanasmalar_sefer_id_fkey  FOREIGN KEY (sefer_id)  REFERENCES sefer (sefer_id),
+    CONSTRAINT yanasmalar_rihtim_id_fkey FOREIGN KEY (rihtim_id) REFERENCES rihtim (rihtim_id)
+);
+
+-- YukManifestosu: İK-22 (Sefer-Konteyner M:N ara tablosu)
+CREATE TABLE yukmanifestosu (
+    manifesto_id  INTEGER GENERATED ALWAYS AS IDENTITY,
+    sefer_id      INTEGER     NOT NULL,
+    konteyner_id  INTEGER     NOT NULL,
+    islem_turu    VARCHAR(15) NOT NULL,
+    CONSTRAINT yukmanifestosu_pkey PRIMARY KEY (manifesto_id),
+    CONSTRAINT yukmanifestosu_sefer_konteyner_key UNIQUE (sefer_id, konteyner_id),
+    CONSTRAINT yukmanifestosu_islem_turu_check
+        CHECK (islem_turu IN ('Yukleme', 'Bosaltma')),                          -- İK-22
+    CONSTRAINT yukmanifestosu_sefer_id_fkey
+        FOREIGN KEY (sefer_id) REFERENCES sefer (sefer_id),
+    CONSTRAINT yukmanifestosu_konteyner_id_fkey
+        FOREIGN KEY (konteyner_id) REFERENCES konteyner (konteyner_id)
+);
+
+CREATE TABLE limanhizmeti (
+    hizmet_id   INTEGER GENERATED ALWAYS AS IDENTITY,
+    hizmet_adi  VARCHAR(60)   NOT NULL,
+    birim_ucret NUMERIC(10,2) NOT NULL,
+    CONSTRAINT limanhizmeti_pkey PRIMARY KEY (hizmet_id),
+    CONSTRAINT limanhizmeti_hizmet_adi_key UNIQUE (hizmet_adi),                 -- İK-23
+    CONSTRAINT limanhizmeti_birim_ucret_check CHECK (birim_ucret >= 0)
+);
+
+-- AlinanHizmetler: İK-24 (Yanasma-LimanHizmeti M:N ara tablosu)
+CREATE TABLE alinanhizmetler (
+    kayit_id     INTEGER GENERATED ALWAYS AS IDENTITY,
+    yanasma_id   INTEGER       NOT NULL,
+    hizmet_id    INTEGER       NOT NULL,
+    miktar       NUMERIC(10,2) NOT NULL,
+    toplam_tutar NUMERIC(12,2) NOT NULL,
+    CONSTRAINT alinanhizmetler_pkey PRIMARY KEY (kayit_id),
+    CONSTRAINT alinanhizmetler_miktar_check CHECK (miktar > 0),
+    CONSTRAINT alinanhizmetler_yanasma_id_fkey FOREIGN KEY (yanasma_id)
+        REFERENCES yanasmalar (yanasma_id) ON DELETE CASCADE,
+    CONSTRAINT alinanhizmetler_hizmet_id_fkey FOREIGN KEY (hizmet_id)
+        REFERENCES limanhizmeti (hizmet_id)
+);
+
+-- Fatura: İK-25 (bir yanaşmaya tek fatura), İK-26 (ödendi fatura silinemez)
+CREATE TABLE fatura (
+    fatura_id     INTEGER GENERATED ALWAYS AS IDENTITY,
+    yanasma_id    INTEGER       NOT NULL,
+    sirket_id     INTEGER       NOT NULL,
+    kesim_tarihi  date          NOT NULL DEFAULT CURRENT_DATE,
+    genel_toplam  NUMERIC(14,2) NOT NULL,
+    odeme_durumu  VARCHAR(15)   NOT NULL DEFAULT 'Odenmedi',
+    CONSTRAINT fatura_pkey PRIMARY KEY (fatura_id),
+    CONSTRAINT fatura_yanasma_id_key UNIQUE (yanasma_id),                       -- İK-25 (1:1)
+    CONSTRAINT fatura_genel_toplam_check CHECK (genel_toplam >= 0),
+    CONSTRAINT fatura_odeme_durumu_check
+        CHECK (odeme_durumu IN ('Odenmedi', 'Kismi', 'Odendi')),
+    CONSTRAINT fatura_yanasma_id_fkey FOREIGN KEY (yanasma_id)
+        REFERENCES yanasmalar (yanasma_id),
+    CONSTRAINT fatura_sirket_id_fkey FOREIGN KEY (sirket_id)
+        REFERENCES denizciliksirketi (sirket_id)
+);
+
+-- DenetimLog: İK-27 (tetikleyici ile beslenir)
+CREATE TABLE denetimlog (
+    log_id       INTEGER GENERATED ALWAYS AS IDENTITY,
+    tablo_adi    VARCHAR(50) NOT NULL,
+    islem_tipi   VARCHAR(10) NOT NULL,
+    aciklama     TEXT,
+    islem_tarihi TIMESTAMP   NOT NULL DEFAULT now(),
+    CONSTRAINT denetimlog_pkey PRIMARY KEY (log_id)
+);
+
+
+/* ============================================================================
+   BÖLÜM 2 — FONKSİYONLAR VE SAKLI YORDAMLAR
+   ============================================================================ */
+
+-- fn_bos_rihtimlar: Limandaki müsait rıhtımları listeler.
+-- Uygulama kullanımı: Yanaşma Başlat ekranında rıhtım listesi.
+CREATE FUNCTION fn_bos_rihtimlar(p_liman_id INTEGER)
+RETURNS TABLE (rihtim_id INTEGER, rihtim_kodu VARCHAR,
+               maks_uzunluk_m NUMERIC, derinlik_m NUMERIC)
+LANGUAGE SQL STABLE
+AS $$
+    SELECT r.rihtim_id, r.rihtim_kodu, r.maks_uzunluk_m, r.derinlik_m
+    FROM rihtim r
+    WHERE r.liman_id = p_liman_id AND r.durum = 'Bos'
+    ORDER BY r.rihtim_kodu;
+$$;
+
+-- fn_kaptan_sefer_sayisi: Kaptanın tamamlanan sefer sayısı.
+CREATE FUNCTION fn_kaptan_sefer_sayisi(p_kaptan_id INTEGER)
+RETURNS INTEGER
+LANGUAGE SQL STABLE
+AS $$
+    SELECT COUNT(*)::int
+    FROM sefer
+    WHERE kaptan_id = p_kaptan_id AND sefer_durumu = 'Tamamlandi';
+$$;
+
+-- fn_yanasma_toplam: Yanaşmanın toplam borcu = rıhtım ücreti + hizmetler (İK-25).
+CREATE FUNCTION fn_yanasma_toplam(p_yanasma_id INTEGER)
+RETURNS NUMERIC
+LANGUAGE SQL STABLE
+AS $$
+    SELECT COALESCE(y.rihtim_ucreti, 0)
+         + COALESCE((SELECT SUM(a.toplam_tutar)
+                     FROM alinanhizmetler a
+                     WHERE a.yanasma_id = y.yanasma_id), 0)
+    FROM yanasmalar y
+    WHERE y.yanasma_id = p_yanasma_id;
+$$;
+
+-- sp_yanasma_baslat: Yanaşma kaydı açar, seferi tamamlar.
+-- Uygunluk ve rıhtım durum tetikleyicileri bu işlemde otomatik devreye girer.
+CREATE PROCEDURE sp_yanasma_baslat(IN p_sefer_id INTEGER, IN p_rihtim_id INTEGER)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO yanasmalar (sefer_id, rihtim_id, giris_zamani)
+    VALUES (p_sefer_id, p_rihtim_id, now());
+
+    UPDATE sefer
+    SET gerceklesen_varis = now(), sefer_durumu = 'Tamamlandi'
+    WHERE sefer_id = p_sefer_id;
+END;
+$$;
+
+-- sp_yanasma_bitir: Çıkışı işler, rıhtım ücretini hesaplar (saat x boy x 2.5).
+-- Rıhtım durum tetikleyicisi çıkışta rıhtımı 'Bos' yapar (İK-20).
+CREATE PROCEDURE sp_yanasma_bitir(IN p_yanasma_id INTEGER)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_giris   timestamp;
+    v_uzunluk numeric;
+    v_saat    numeric;
+BEGIN
+    SELECT y.giris_zamani, g.uzunluk_m
+      INTO v_giris, v_uzunluk
+    FROM yanasmalar y
+    JOIN sefer s ON s.sefer_id = y.sefer_id
+    JOIN gemi  g ON g.gemi_id  = s.gemi_id
+    WHERE y.yanasma_id = p_yanasma_id AND y.cikis_zamani IS NULL;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Yanasma % bulunamadi veya zaten sonlanmis.', p_yanasma_id;
+    END IF;
+
+    v_saat := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (now() - v_giris)) / 3600));
+
+    UPDATE yanasmalar
+    SET cikis_zamani  = GREATEST(now(), v_giris + interval '1 minute'),
+        rihtim_ucreti = v_saat * v_uzunluk * 2.5
+    WHERE yanasma_id = p_yanasma_id;
+END;
+$$;
+
+-- sp_fatura_olustur: Tamamlanmış yanaşma için fatura keser (İK-25).
+CREATE PROCEDURE sp_fatura_olustur(IN p_yanasma_id INTEGER)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_sirket int;
+    v_cikis  timestamp;
+BEGIN
+    SELECT g.sirket_id, y.cikis_zamani
+      INTO v_sirket, v_cikis
+    FROM yanasmalar y
+    JOIN sefer s ON s.sefer_id = y.sefer_id
+    JOIN gemi  g ON g.gemi_id  = s.gemi_id
+    WHERE y.yanasma_id = p_yanasma_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Yanasma % bulunamadi.', p_yanasma_id;
+    END IF;
+    IF v_cikis IS NULL THEN
+        RAISE EXCEPTION 'Yanasma % henuz bitmedi, fatura kesilemez.', p_yanasma_id;
+    END IF;
+
+    INSERT INTO fatura (yanasma_id, sirket_id, kesim_tarihi, genel_toplam, odeme_durumu)
+    VALUES (p_yanasma_id, v_sirket, CURRENT_DATE,
+            fn_yanasma_toplam(p_yanasma_id), 'Odenmedi');
+END;
+$$;
+
+/* ---- Aşağıdaki fonksiyonlar TETİKLEYİCİ fonksiyonlarıdır;
+       gereksinimdeki fonksiyon/yordam sayımına dahil değildir. ---- */
+
+-- fn_yanasma_uygunluk (İK-19): Rıhtım-leydi liman uyumu, gemi boyu, müsaitlik.
+CREATE FUNCTION fn_yanasma_uygunluk() RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_durum   varchar;
+    v_maks    numeric;
+    v_rliman  int;
+    v_varis   int;
+    v_uzunluk numeric;
+BEGIN
+    SELECT durum, maks_uzunluk_m, liman_id
+      INTO v_durum, v_maks, v_rliman
+    FROM rihtim WHERE rihtim_id = NEW.rihtim_id;
+
+    SELECT s.varis_liman_id, g.uzunluk_m
+      INTO v_varis, v_uzunluk
+    FROM sefer s JOIN gemi g ON g.gemi_id = s.gemi_id
+    WHERE s.sefer_id = NEW.sefer_id;
+
+    IF v_rliman <> v_varis THEN
+        RAISE EXCEPTION 'Rihtim, seferin varis limanina ait degil.';
+    END IF;
+    IF v_uzunluk > v_maks THEN
+        RAISE EXCEPTION 'Gemi (% m) rihtima (% m) sigmiyor.', v_uzunluk, v_maks;
+    END IF;
+    IF NEW.cikis_zamani IS NULL AND v_durum <> 'Bos' THEN
+        RAISE EXCEPTION 'Rihtim su an musait degil (durum: %).', v_durum;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- fn_rihtim_durum_guncelle (İK-20): Girişte 'Dolu', çıkışta 'Bos'.
+CREATE FUNCTION fn_rihtim_durum_guncelle() RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'INSERT' AND NEW.cikis_zamani IS NULL THEN
+        UPDATE rihtim SET durum = 'Dolu' WHERE rihtim_id = NEW.rihtim_id;
+    ELSIF TG_OP = 'UPDATE'
+          AND OLD.cikis_zamani IS NULL AND NEW.cikis_zamani IS NOT NULL THEN
+        UPDATE rihtim SET durum = 'Bos' WHERE rihtim_id = NEW.rihtim_id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- fn_rihtim_kapasite_kontrol (İK-3): Liman kapasitesinden fazla rıhtım eklenemez.
+CREATE FUNCTION fn_rihtim_kapasite_kontrol() RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_kapasite int;
+    v_mevcut   int;
+BEGIN
+    SELECT rihtim_kapasitesi INTO v_kapasite FROM liman WHERE liman_id = NEW.liman_id;
+    SELECT COUNT(*) INTO v_mevcut FROM rihtim WHERE liman_id = NEW.liman_id;
+    IF v_mevcut >= v_kapasite THEN
+        RAISE EXCEPTION 'Limanin rihtim kapasitesi dolu (%/%).', v_mevcut, v_kapasite;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- fn_hizmet_tutar_hesapla (İK-24): toplam_tutar = miktar x birim_ucret.
+CREATE FUNCTION fn_hizmet_tutar_hesapla() RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_birim numeric;
+BEGIN
+    SELECT birim_ucret INTO v_birim FROM limanhizmeti WHERE hizmet_id = NEW.hizmet_id;
+    NEW.toplam_tutar := NEW.miktar * v_birim;
+    RETURN NEW;
+END;
+$$;
+
+-- fn_manifesto_kontrol (İK-10, İK-22): Sadece konteyner gemisi, TEU sınırı.
+CREATE FUNCTION fn_manifesto_kontrol() RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_tur varchar;
+    v_teu int;
+    v_say int;
+BEGIN
+    SELECT g.gemi_turu, k.teu_kapasitesi
+      INTO v_tur, v_teu
+    FROM sefer s
+    JOIN gemi g ON g.gemi_id = s.gemi_id
+    LEFT JOIN konteynergemisi k ON k.gemi_id = g.gemi_id
+    WHERE s.sefer_id = NEW.sefer_id;
+
+    IF v_tur IS NULL OR v_tur <> 'Konteyner' THEN
+        RAISE EXCEPTION 'Bu seferin gemisi konteyner gemisi degil (%).', v_tur;
+    END IF;
+
+    -- Kapasite sayımına yalnızca YUKLEME kayıtları dahil edilir.
+    SELECT COUNT(*) INTO v_say
+    FROM yukmanifestosu
+    WHERE sefer_id = NEW.sefer_id AND islem_turu = 'Yukleme';
+
+    IF v_say >= v_teu THEN
+        RAISE EXCEPTION 'Gemi TEU kapasitesi (%) doldu.', v_teu;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- fn_gemi_alt_tur_kontrol (İK-10, Total kalıtım): Her geminin alt tür kaydı zorunlu.
+CREATE FUNCTION fn_gemi_alt_tur_kontrol() RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_var boolean;
+BEGIN
+    IF NEW.gemi_turu = 'Konteyner' THEN
+        SELECT EXISTS (SELECT 1 FROM konteynergemisi WHERE gemi_id = NEW.gemi_id) INTO v_var;
+    ELSIF NEW.gemi_turu = 'Tanker' THEN
+        SELECT EXISTS (SELECT 1 FROM tankergemisi WHERE gemi_id = NEW.gemi_id) INTO v_var;
+    ELSE
+        SELECT EXISTS (SELECT 1 FROM yolcugemisi WHERE gemi_id = NEW.gemi_id) INTO v_var;
+    END IF;
+
+    IF NOT v_var THEN
+        RAISE EXCEPTION 'Gemi % (%) icin alt tur kaydi eksik.',
+            NEW.gemi_id, NEW.gemi_turu;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+-- fn_fatura_silme_engelle (İK-26): 'Odendi' faturalar silinemez.
+CREATE FUNCTION fn_fatura_silme_engelle() RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF OLD.odeme_durumu = 'Odendi' THEN
+        RAISE EXCEPTION 'Odendi durumundaki fatura silinemez (Fatura %).', OLD.fatura_id;
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+-- fn_denetim_log (İK-27): Gemi/sefer/fatura işlemlerini JSON detayla loglar.
+CREATE FUNCTION fn_denetim_log() RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        INSERT INTO denetimlog (tablo_adi, islem_tipi, aciklama)
+        VALUES (TG_TABLE_NAME, TG_OP, to_jsonb(OLD)::text);
+        RETURN OLD;
+    ELSE
+        INSERT INTO denetimlog (tablo_adi, islem_tipi, aciklama)
+        VALUES (TG_TABLE_NAME, TG_OP, to_jsonb(NEW)::text);
+        RETURN NEW;
+    END IF;
+END;
+$$;
+
+
+/* ============================================================================
+   BÖLÜM 3 — ÖRNEK VERİLER
+   Not: Tetikleyiciler henüz tanımlı olmadığı için yükleme sırasında
+   denetimlog'a otomatik kayıt yazılmaz; örnek log kayıtları aşağıda verilir.
+   ============================================================================ */
+
+INSERT INTO ulke OVERRIDING SYSTEM VALUE VALUES
+    (1, 'Türkiye', 'TUR'),
+    (2, 'Yunanistan', 'GRC'),
+    (3, 'İtalya', 'ITA'),
+    (4, 'Almanya', 'DEU');
+
+INSERT INTO denizciliksirketi OVERRIDING SYSTEM VALUE VALUES
+    (1, 'Mavi Deniz Denizcilik A.Ş.', '1234567890', 'info@mavideniz.com'),
+    (2, 'Ege Armatörlük Ltd.', '9876543210', 'iletisim@egearmator.com');
+
+INSERT INTO liman OVERRIDING SYSTEM VALUE VALUES
+    (1, 'Ambarlı Limanı', 1, 'İstanbul', 12),
+    (2, 'Alsancak Limanı', 1, 'İzmir', 8),
+    (3, 'Pire Limanı', 2, 'Pire', 15),
+    (4, 'Cenova Limanı', 3, 'Cenova', 14);
+
+INSERT INTO rihtim OVERRIDING SYSTEM VALUE VALUES
+    (1, 1, 'AMB-01', 400.00, 16.00, 'Bos'),
+    (2, 1, 'AMB-02', 300.00, 14.00, 'Bos'),
+    (3, 2, 'ALS-01', 250.00, 12.00, 'Bos'),
+    (4, 3, 'PIR-01', 350.00, 15.00, 'Bos'),
+    (5, 4, 'GEN-01', 330.00, 14.00, 'Bos');
+
+INSERT INTO gemi OVERRIDING SYSTEM VALUE VALUES
+    (1, 'IMO9811000', 'MV Bosphorus Star', 'Konteyner', 1, 1, 150000, 366.00, 2015),
+    (2, 'IMO9722001', 'MV Aegean Box', 'Konteyner', 2, 2, 90000, 300.00, 2012),
+    (3, 'IMO9633002', 'MT Marmara Oil', 'Tanker', 1, 1, 60000, 244.00, 2010),
+    (4, 'IMO9544003', 'MT Cenova Spirit', 'Tanker', 3, 2, 80000, 274.00, 2018),
+    (5, 'IMO9455004', 'MS Anadolu Princess', 'Yolcu', 1, 1, 70000, 250.00, 2016),
+    (6, 'IMO9366005', 'MS Adriatic Dream', 'Yolcu', 3, 2, 95000, 294.00, 2019);
+
+INSERT INTO konteynergemisi VALUES
+    (1, 'Konteyner', 14000, 4),
+    (2, 'Konteyner', 8000, 3);
+
+INSERT INTO tankergemisi VALUES
+    (3, 'Tanker', 75000.00, 'Sinif 3'),
+    (4, 'Tanker', 95000.00, 'Sinif 2');
+
+INSERT INTO yolcugemisi VALUES
+    (5, 'Yolcu', 2400, 900),
+    (6, 'Yolcu', 3200, 1300);
+
+INSERT INTO kaptan OVERRIDING SYSTEM VALUE VALUES
+    (1, 'Mehmet', 'Yılmaz', 'TR-CAP-1001', 18),
+    (2, 'Giorgos', 'Papadakis', 'GR-CAP-2002', 12),
+    (3, 'Luca', 'Rossi', 'IT-CAP-3003', 22);
+
+INSERT INTO konteyner OVERRIDING SYSTEM VALUE VALUES
+    (1, 'MSCU1234567', '40HC', 22500.00, 'Teslim'),
+    (2, 'MSCU2345678', '20DC', 18000.00, 'Teslim'),
+    (3, 'TCLU3456789', '40DC', 24000.00, 'Teslim'),
+    (4, 'TCLU4567890', '20RF', 15000.00, 'Teslim'),
+    (5, 'CMAU5678901', '40HC', 21000.00, 'Limanda'),
+    (6, 'CMAU6789012', '20DC', 17500.00, 'Limanda');
+
+INSERT INTO sefer OVERRIDING SYSTEM VALUE VALUES
+    (1, 1, 1, 4, 1, '2026-12-01 08:00:00', '2026-12-01 09:30:00', 'Tamamlandi'),
+    (2, 3, 2, 3, 2, '2026-12-03 14:00:00', '2026-12-03 14:20:00', 'Tamamlandi'),
+    (3, 2, 3, 1, 3, '2026-12-12 10:00:00', NULL, 'Planlandi'),
+    (4, 5, 1, 2, 4, '2026-12-15 07:00:00', NULL, 'Yolda');
+
+INSERT INTO yanasmalar OVERRIDING SYSTEM VALUE VALUES
+    (1, 2, 3, '2026-12-03 15:00:00', '2026-12-03 23:00:00', 4880.00),
+    (2, 1, 1, '2026-12-01 10:00:00', '2026-12-02 10:00:00', 21960.00);
+
+INSERT INTO yukmanifestosu OVERRIDING SYSTEM VALUE VALUES
+    (1, 1, 1, 'Bosaltma'),
+    (2, 1, 2, 'Bosaltma'),
+    (3, 1, 3, 'Bosaltma'),
+    (4, 1, 4, 'Bosaltma'),
+    (5, 3, 5, 'Yukleme'),
+    (6, 3, 6, 'Yukleme');
+
+INSERT INTO limanhizmeti OVERRIDING SYSTEM VALUE VALUES
+    (1, 'Römorkaj', 1500.00),
+    (2, 'Kılavuzluk', 800.00),
+    (3, 'Su İkmali', 300.00),
+    (4, 'Atık Alımı', 450.00);
+
+INSERT INTO alinanhizmetler OVERRIDING SYSTEM VALUE VALUES
+    (1, 1, 1, 2.00, 3000.00),
+    (2, 2, 3, 5.00, 1500.00),
+    (3, 1, 2, 1.00, 800.00);
+
+INSERT INTO fatura OVERRIDING SYSTEM VALUE VALUES
+    (1, 1, 1, '2026-12-09', 8680.00, 'Odenmedi'),
+    (2, 2, 1, '2026-12-09', 23460.00, 'Odenmedi');
+
+INSERT INTO denetimlog OVERRIDING SYSTEM VALUE VALUES
+    (1, 'gemi', 'INSERT', '{"imo_no": "IMO9811000", "gemi_id": 1, "groston": 150000, "ulke_id": 1, "gemi_adi": "MV Bosphorus Star", "gemi_turu": "Konteyner", "sirket_id": 1, "uzunluk_m": 366.00, "yapim_yili": 2015}', '2026-12-09 18:41:30.112341'),
+    (2, 'gemi', 'INSERT', '{"imo_no": "IMO9722001", "gemi_id": 2, "groston": 90000, "ulke_id": 2, "gemi_adi": "MV Aegean Box", "gemi_turu": "Konteyner", "sirket_id": 2, "uzunluk_m": 300.00, "yapim_yili": 2012}', '2026-12-09 18:41:30.112341'),
+    (3, 'gemi', 'INSERT', '{"imo_no": "IMO9633002", "gemi_id": 3, "groston": 60000, "ulke_id": 1, "gemi_adi": "MT Marmara Oil", "gemi_turu": "Tanker", "sirket_id": 1, "uzunluk_m": 244.00, "yapim_yili": 2010}', '2026-12-09 18:41:30.112341'),
+    (4, 'gemi', 'INSERT', '{"imo_no": "IMO9544003", "gemi_id": 4, "groston": 80000, "ulke_id": 3, "gemi_adi": "MT Cenova Spirit", "gemi_turu": "Tanker", "sirket_id": 2, "uzunluk_m": 274.00, "yapim_yili": 2018}', '2026-12-09 18:41:30.112341'),
+    (5, 'gemi', 'INSERT', '{"imo_no": "IMO9455004", "gemi_id": 5, "groston": 70000, "ulke_id": 1, "gemi_adi": "MS Anadolu Princess", "gemi_turu": "Yolcu", "sirket_id": 1, "uzunluk_m": 250.00, "yapim_yili": 2016}', '2026-12-09 18:41:30.112341'),
+    (6, 'gemi', 'INSERT', '{"imo_no": "IMO9366005", "gemi_id": 6, "groston": 95000, "ulke_id": 3, "gemi_adi": "MS Adriatic Dream", "gemi_turu": "Yolcu", "sirket_id": 2, "uzunluk_m": 294.00, "yapim_yili": 2019}', '2026-12-09 18:41:30.112341'),
+    (7, 'sefer', 'INSERT', '{"gemi_id": 1, "sefer_id": 1, "kaptan_id": 1, "sefer_durumu": "Tamamlandi", "cikis_liman_id": 4, "varis_liman_id": 1, "planlanan_varis": "2026-12-01T08:00:00", "gerceklesen_varis": "2026-12-01T09:30:00"}', '2026-12-09 18:41:30.112341'),
+    (8, 'sefer', 'INSERT', '{"gemi_id": 3, "sefer_id": 2, "kaptan_id": 2, "sefer_durumu": "Tamamlandi", "cikis_liman_id": 3, "varis_liman_id": 2, "planlanan_varis": "2026-12-03T14:00:00", "gerceklesen_varis": "2026-12-03T14:20:00"}', '2026-12-09 18:41:30.112341'),
+    (9, 'sefer', 'INSERT', '{"gemi_id": 2, "sefer_id": 3, "kaptan_id": 3, "sefer_durumu": "Planlandi", "cikis_liman_id": 1, "varis_liman_id": 3, "planlanan_varis": "2026-12-12T10:00:00", "gerceklesen_varis": null}', '2026-12-09 18:41:30.112341'),
+    (10, 'sefer', 'INSERT', '{"gemi_id": 5, "sefer_id": 4, "kaptan_id": 1, "sefer_durumu": "Yolda", "cikis_liman_id": 2, "varis_liman_id": 4, "planlanan_varis": "2026-12-15T07:00:00", "gerceklesen_varis": null}', '2026-12-09 18:41:30.112341'),
+    (11, 'fatura', 'INSERT', '{"fatura_id": 1, "sirket_id": 1, "yanasma_id": 1, "genel_toplam": 8680.00, "kesim_tarihi": "2026-12-09", "odeme_durumu": "Odenmedi"}', '2026-12-09 19:02:55.608851'),
+    (12, 'fatura', 'INSERT', '{"fatura_id": 2, "sirket_id": 1, "yanasma_id": 2, "genel_toplam": 23460.00, "kesim_tarihi": "2026-12-09", "odeme_durumu": "Odenmedi"}', '2026-12-09 19:02:55.608851'),
+    (16, 'gemi', 'UPDATE', '{"imo_no": "IMO9633002", "gemi_id": 3, "groston": 60000, "ulke_id": 1, "gemi_adi": "MT Marmara Oil", "gemi_turu": "Tanker", "sirket_id": 1, "uzunluk_m": 244.00, "yapim_yili": 2010}', '2026-12-09 19:20:29.732359'),
+    (17, 'gemi', 'UPDATE', '{"imo_no": "IMO9633002", "gemi_id": 3, "groston": 60000, "ulke_id": 1, "gemi_adi": "MT Marmara Oil", "gemi_turu": "Tanker", "sirket_id": 1, "uzunluk_m": 244.00, "yapim_yili": 2010}', '2026-12-09 19:24:49.816758'),
+    (18, 'gemi', 'UPDATE', '{"imo_no": "IMO9633002", "gemi_id": 3, "groston": 60000, "ulke_id": 1, "gemi_adi": "MT Marmara Oil", "gemi_turu": "Tanker", "sirket_id": 1, "uzunluk_m": 244.00, "yapim_yili": 2010}', '2026-12-09 19:25:49.140535');
+
+-- Identity (otomatik artan) sütunların sayaçlarını gerçek verilere ayarla
+SELECT pg_catalog.setval('ulke_ulke_id_seq', 4, TRUE);
+SELECT pg_catalog.setval('denizciliksirketi_sirket_id_seq', 2, TRUE);
+SELECT pg_catalog.setval('liman_liman_id_seq', 4, TRUE);
+SELECT pg_catalog.setval('rihtim_rihtim_id_seq', 5, TRUE);
+SELECT pg_catalog.setval('gemi_gemi_id_seq', 8, TRUE);
+SELECT pg_catalog.setval('kaptan_kaptan_id_seq', 3, TRUE);
+SELECT pg_catalog.setval('konteyner_konteyner_id_seq', 12, TRUE);
+SELECT pg_catalog.setval('sefer_sefer_id_seq', 4, TRUE);
+SELECT pg_catalog.setval('yanasmalar_yanasma_id_seq', 3, TRUE);
+SELECT pg_catalog.setval('yukmanifestosu_manifesto_id_seq', 12, TRUE);
+SELECT pg_catalog.setval('limanhizmeti_hizmet_id_seq', 8, TRUE);
+SELECT pg_catalog.setval('alinanhizmetler_kayit_id_seq', 3, TRUE);
+SELECT pg_catalog.setval('fatura_fatura_id_seq', 3, TRUE);
+SELECT pg_catalog.setval('denetimlog_log_id_seq', 19, TRUE);
+
+
+/* ============================================================================
+   BÖLÜM 4 — TETİKLEYİCİLER
+   Veri yüklemesinden sonra oluşturulur: böylece örnek veriler yüklenirken
+   denetim tetikleyicileri mükerrer kayıt üretmez.
+   ============================================================================ */
+
+-- İK-19: Yanaşma uygunluk kontrolü (ekleme ve güncellemede)
+CREATE TRIGGER trg_yanasma_uygunluk
+BEFORE INSERT OR UPDATE ON yanasmalar
+FOR EACH ROW EXECUTE FUNCTION fn_yanasma_uygunluk();
+
+-- İK-20: Rıhtım durumunun otomatik güncellenmesi
+CREATE TRIGGER trg_rihtim_durum
+AFTER INSERT OR UPDATE ON yanasmalar
+FOR EACH ROW EXECUTE FUNCTION fn_rihtim_durum_guncelle();
+
+-- İK-3: Liman rıhtım kapasitesi kontrolü
+CREATE TRIGGER trg_rihtim_kapasite
+BEFORE INSERT ON rihtim
+FOR EACH ROW EXECUTE FUNCTION fn_rihtim_kapasite_kontrol();
+
+-- İK-24: Hizmet tutarının otomatik hesaplanması
+CREATE TRIGGER trg_hizmet_tutar
+BEFORE INSERT OR UPDATE ON alinanhizmetler
+FOR EACH ROW EXECUTE FUNCTION fn_hizmet_tutar_hesapla();
+
+-- İK-10, İK-22: Manifesto kaydında gemi türü ve TEU kapasite kontrolü
+CREATE TRIGGER trg_manifesto_kontrol
+BEFORE INSERT ON yukmanifestosu
+FOR EACH ROW EXECUTE FUNCTION fn_manifesto_kontrol();
+
+-- İK-10 (Total kalıtım): Gemi eklendikten sonra alt tür kaydı zorunlu.
+-- DEFERRED: üst kayıt ile alt tür kaydı aynı işlemde (transaction) eklenebilir.
+CREATE CONSTRAINT TRIGGER trg_gemi_total_kalitim
+AFTER INSERT ON gemi DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION fn_gemi_alt_tur_kontrol();
+
+-- İK-26: Ödenmiş faturanın silinmesinin engellenmesi
+CREATE TRIGGER trg_fatura_silme_engelle
+BEFORE DELETE ON fatura
+FOR EACH ROW EXECUTE FUNCTION fn_fatura_silme_engelle();
+
+-- İK-27: Denetim kayıtları
+CREATE TRIGGER trg_log_gemi
+AFTER INSERT OR UPDATE OR DELETE ON gemi
+FOR EACH ROW EXECUTE FUNCTION fn_denetim_log();
+
+CREATE TRIGGER trg_log_sefer
+AFTER INSERT OR UPDATE OR DELETE ON sefer
+FOR EACH ROW EXECUTE FUNCTION fn_denetim_log();
+
+CREATE TRIGGER trg_log_fatura
+AFTER INSERT OR UPDATE OR DELETE ON fatura
+FOR EACH ROW EXECUTE FUNCTION fn_denetim_log();
